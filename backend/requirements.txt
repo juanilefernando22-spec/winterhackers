@@ -1,0 +1,10 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.2
+sqlalchemy==2.0.40
+pydantic==2.11.3
+pydantic[email]==2.11.3
+python-multipart==0.0.20
+PyJWT==2.10.1
+qrcode[pil]==8.2
+pillow==11.2.1
+ortools==9.12.4544
