@@ -1,0 +1,32 @@
+# Environment variables & secrets (NEVER commit!)
+.env
+.env.*
+!.env.example
+
+# Firebase service account keys & credentials
+*service-account*.json
+*serviceAccount*.json
+*firebase-adminsdk*.json
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+.firebase/
+*.key
+*.pem
+
+# Python virtual environment & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Local runtime data & uploads
+backend/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Node / OS files
+node_modules/
+.DS_Store

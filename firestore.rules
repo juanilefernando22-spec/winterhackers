@@ -1,0 +1,470 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — WedWise AI (Cloud Firestore Standard Edition)
+// ===============================================================
+//
+// Authentication & Authorization:
+//   Firebase Auth custom claims are minted exclusively by the Python
+//   Firebase Admin backend:
+//     - Organiser: request.auth.token.role == 'organiser'
+//                  request.auth.token.wedding_id == <weddingId>
+//     - Guest:     request.auth.token.role == 'guest'
+//                  request.auth.token.wedding_id == <weddingId>
+//   Password material ('password', 'password_hash', 'plain_password')
+//   must NEVER be stored in any client-writable Firestore document.
+//
+// 1. Collection: organisers/{uid}
+//    Document ID: Firebase Auth UID of the organiser
+//    Access: read by self organiser only; all client writes denied (Admin SDK only).
+//
+// 2. Collection: wedding_codes/{code}
+//    Document ID: Wedding organiser code (e.g., WED-2026-A82K9)
+//    Access: all client reads & writes denied (Admin SDK only, prevents enumeration).
+//
+// 3. Collection: weddings/{weddingId}
+//    Document ID: Wedding identifier
+//    Fields (immutable): organiser_uid, wedding_code, created_at
+//    Fields (organiser-mutable):
+//      - wedding_name: string (1..200 chars)
+//      - couple_names: string (1..200 chars)
+//      - wedding_date: string (1..50 chars)
+//      - marriage_time: string (1..30 chars)
+//      - marriage_venue: string (1..300 chars)
+//      - reception_date: string (1..50 chars)
+//      - reception_time: string (1..30 chars)
+//      - reception_venue: string (1..300 chars)
+//      - gift_notes: string (0..500 chars)
+//      - updated_at: timestamp or ISO 8601 string (<= 64 chars)
+//    Access: read by organiser of wedding (or organiser_uid match) or guest of wedding;
+//            create/delete denied (Admin SDK only); validated update by organiser.
+//
+// 4. Subcollection: weddings/{weddingId}/guests/{guestUid}
+//    Document ID: Firebase Auth UID of the guest (contains PII)
+//    Fields (organiser-mutable):
+//      - full_name: string (1..140 chars)
+//      - phone: string (5..30 chars)
+//      - group_name: string (0..120 chars)
+//      - family_seating_pref: string (0..120 chars)
+//      - food_preference: string (0..80 chars)
+//      - accessible_guest_names: string (0..500 chars)
+//      - accessibility_notes: string (0..500 chars)
+//      - priority_seating: bool
+//      - has_wheelchair: bool
+//      - cancelled: bool
+//      - attending_count: int (1..20)
+//      - family_count: int (0..20)
+//      - wheelchair_count: int (0..20)
+//      - assistance_count: int (0..20)
+//      - reception_status: enum ['Registered', 'Arrived', 'Cancelled']
+//      - marriage_status: enum ['Registered', 'Arrived', 'Cancelled']
+//      - updated_at: timestamp or ISO 8601 string (<= 64 chars)
+//    Access: read by organiser of wedding or the guest themselves ONLY;
+//            create/delete denied (Admin SDK only); validated update by organiser.
+//
+// 5. Subcollection: weddings/{weddingId}/guest_lookups/{lookupId}
+//    Access: all client reads & writes denied (Admin SDK only).
+//
+// 6. Subcollection: weddings/{weddingId}/tables/{tableId}
+//    Fields (organiser-mutable):
+//      - condition_status: enum ['Available', 'Occupied', 'Damaged', 'Under Maintenance', 'Unavailable']
+//      - condition_note: string (0..500 chars)
+//      - updated_at: timestamp or ISO 8601 string (<= 64 chars)
+//    Access: read & validated update by organiser of wedding;
+//            create/delete denied (Admin SDK only).
+//
+// 7. Subcollection: weddings/{weddingId}/seat_assignments/{assignmentId}
+//    Contains: event_type, table_id, guest_uid, seat_number, ...
+//    Access: read by organiser of wedding, or guest of wedding where
+//            resource.data.guest_uid == request.auth.uid (query-safe for
+//            where('guest_uid', '==', uid)); all client writes denied.
+//
+// 8. Subcollection: weddings/{weddingId}/guest_assignments/{guestUid}
+//    Access: read by organiser of wedding or self guest; all client writes denied.
+//
+// 9. Subcollection: weddings/{weddingId}/damage_alerts/{alertId}
+//    Access: read by organiser of wedding; all client writes denied.
+//
+// 10. Subcollection: weddings/{weddingId}/emergency_requests/{reqId}
+//     Access: read by organiser of wedding; all client writes denied.
+//
+// 11. Subcollection: weddings/{weddingId}/gifts/{giftId}
+//     Allowed fields: ['title', 'category', 'description', 'optional_link',
+//                      'image_url', 'image_filename', 'created_at', 'updated_at']
+//     Required fields: ['title', 'category', 'description', 'optional_link',
+//                       'created_at', 'updated_at']
+//     Immutable fields on update: created_at
+//     Access: read by organiser or guest of wedding; create/update/delete by organiser.
+//
+// 12. Subcollection: weddings/{weddingId}/announcements/{announcementId}
+//     Allowed/Required fields: ['event_type', 'title', 'body', 'created_at', 'updated_at']
+//     event_type: enum ['reception', 'marriage', 'both']
+//     Immutable fields on update: created_at
+//     Access: read by organiser or guest of wedding; create/update/delete by organiser.
+//
+// 13. Subcollection: weddings/{weddingId}/audit_logs/{logId}
+//     Access: read by organiser of wedding; all client writes denied (immutable trail).
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOrganiser() {
+      return isSignedIn() && request.auth.token.get('role', '') == 'organiser';
+    }
+
+    function isGuest() {
+      return isSignedIn() && request.auth.token.get('role', '') == 'guest';
+    }
+
+    function isOrganiserOf(weddingId) {
+      return isOrganiser() && request.auth.token.get('wedding_id', '') == weddingId;
+    }
+
+    function isGuestOf(weddingId) {
+      return isGuest() && request.auth.token.get('wedding_id', '') == weddingId;
+    }
+
+    function isSelfGuest(weddingId, guestUid) {
+      return isGuestOf(weddingId) && request.auth.uid == guestUid;
+    }
+
+    function hasNoPasswordFields() {
+      return !request.resource.data.keys().hasAny([
+        'password',
+        'password_hash',
+        'plain_password'
+      ]);
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string &&
+        val.size() >= minLen &&
+        val.size() <= maxLen;
+    }
+
+    function isValidOptionalUrl(val) {
+      return val is string &&
+        val.size() <= 500 &&
+        (val == '' ||
+          val.matches('^https://[^\\s]+$') ||
+          val.matches('^http://[^\\s]+$'));
+    }
+
+    function isValidOptionalGiftImageUrl(val) {
+      return val == null ||
+        isValidOptionalUrl(val) ||
+        (val is string &&
+          val.size() <= 200 &&
+          val.matches('^/api/uploads/[A-Za-z0-9._-]+$') &&
+          !val.matches('.*\\.\\..*'));
+    }
+
+    function isValidOptionalFilename(val) {
+      return val == null ||
+        val == '' ||
+        (val is string &&
+          val.size() <= 160 &&
+          val.matches('^[A-Za-z0-9._-]+$') &&
+          !val.matches('.*\\.\\..*'));
+    }
+
+    function isValidTimestampOrDateStr(val) {
+      return val is timestamp ||
+        (val is string &&
+          val.size() >= 10 &&
+          val.size() <= 64 &&
+          val.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})?$'));
+    }
+
+    function isValidOptionalStrField(data, field, minLen, maxLen) {
+      return !(field in data) || isValidStr(data[field], minLen, maxLen);
+    }
+
+    function isValidOptionalBoolField(data, field) {
+      return !(field in data) || (data[field] is bool);
+    }
+
+    function isValidOptionalIntRange(data, field, minVal, maxVal) {
+      return !(field in data) ||
+        (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidOptionalTimestampField(data, field) {
+      return !(field in data) || isValidTimestampOrDateStr(data[field]);
+    }
+
+    function isValidOptionalEnumField(data, field, allowedValues) {
+      return !(field in data) || (data[field] in allowedValues);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidWeddingUpdate(data) {
+      let mutableFields = [
+        'wedding_name',
+        'couple_names',
+        'wedding_date',
+        'marriage_time',
+        'marriage_venue',
+        'reception_date',
+        'reception_time',
+        'reception_venue',
+        'gift_notes',
+        'updated_at'
+      ];
+      return hasNoPasswordFields() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(mutableFields) &&
+        request.resource.data.diff(resource.data).removedKeys().size() == 0 &&
+        areImmutableFieldsUnchanged(['organiser_uid', 'wedding_code', 'created_at']) &&
+        isValidOptionalStrField(data, 'wedding_name', 1, 200) &&
+        isValidOptionalStrField(data, 'couple_names', 1, 200) &&
+        isValidOptionalStrField(data, 'wedding_date', 1, 50) &&
+        isValidOptionalStrField(data, 'marriage_time', 1, 30) &&
+        isValidOptionalStrField(data, 'marriage_venue', 1, 300) &&
+        isValidOptionalStrField(data, 'reception_date', 1, 50) &&
+        isValidOptionalStrField(data, 'reception_time', 1, 30) &&
+        isValidOptionalStrField(data, 'reception_venue', 1, 300) &&
+        isValidOptionalStrField(data, 'gift_notes', 0, 500) &&
+        isValidOptionalTimestampField(data, 'updated_at');
+    }
+
+    function isValidGuestUpdate(data) {
+      let mutableFields = [
+        'full_name',
+        'phone',
+        'group_name',
+        'family_seating_pref',
+        'food_preference',
+        'accessible_guest_names',
+        'accessibility_notes',
+        'priority_seating',
+        'has_wheelchair',
+        'cancelled',
+        'attending_count',
+        'family_count',
+        'wheelchair_count',
+        'assistance_count',
+        'reception_status',
+        'marriage_status',
+        'updated_at'
+      ];
+      let validStatuses = ['Registered', 'Arrived', 'Cancelled'];
+      return hasNoPasswordFields() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(mutableFields) &&
+        request.resource.data.diff(resource.data).removedKeys().size() == 0 &&
+        isValidOptionalStrField(data, 'full_name', 1, 140) &&
+        isValidOptionalStrField(data, 'phone', 5, 30) &&
+        isValidOptionalStrField(data, 'group_name', 0, 120) &&
+        isValidOptionalStrField(data, 'family_seating_pref', 0, 120) &&
+        isValidOptionalStrField(data, 'food_preference', 0, 80) &&
+        isValidOptionalStrField(data, 'accessible_guest_names', 0, 500) &&
+        isValidOptionalStrField(data, 'accessibility_notes', 0, 500) &&
+        isValidOptionalBoolField(data, 'priority_seating') &&
+        isValidOptionalBoolField(data, 'has_wheelchair') &&
+        isValidOptionalBoolField(data, 'cancelled') &&
+        isValidOptionalIntRange(data, 'attending_count', 1, 20) &&
+        isValidOptionalIntRange(data, 'family_count', 0, 20) &&
+        isValidOptionalIntRange(data, 'wheelchair_count', 0, 20) &&
+        isValidOptionalIntRange(data, 'assistance_count', 0, 20) &&
+        isValidOptionalEnumField(data, 'reception_status', validStatuses) &&
+        isValidOptionalEnumField(data, 'marriage_status', validStatuses) &&
+        isValidOptionalTimestampField(data, 'updated_at');
+    }
+
+    function isValidTableUpdate(data) {
+      let mutableFields = [
+        'condition_status',
+        'condition_note',
+        'updated_at'
+      ];
+      let validConditions = [
+        'Available',
+        'Occupied',
+        'Damaged',
+        'Under Maintenance',
+        'Unavailable'
+      ];
+      return hasNoPasswordFields() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(mutableFields) &&
+        request.resource.data.diff(resource.data).removedKeys().size() == 0 &&
+        ('condition_status' in data) &&
+        data.condition_status in validConditions &&
+        isValidOptionalStrField(data, 'condition_note', 0, 500) &&
+        isValidOptionalTimestampField(data, 'updated_at');
+    }
+
+    function isValidGift(data) {
+      let allowedFields = [
+        'title',
+        'category',
+        'description',
+        'optional_link',
+        'image_url',
+        'image_filename',
+        'created_at',
+        'updated_at'
+      ];
+      let requiredFields = [
+        'title',
+        'category',
+        'description',
+        'optional_link',
+        'created_at',
+        'updated_at'
+      ];
+      return hasNoPasswordFields() &&
+        hasOnlyAllowedFields(allowedFields) &&
+        hasRequiredFields(requiredFields) &&
+        isValidStr(data.title, 2, 140) &&
+        isValidStr(data.category, 1, 60) &&
+        isValidStr(data.description, 0, 500) &&
+        isValidOptionalUrl(data.optional_link) &&
+        (!('image_url' in data) || isValidOptionalGiftImageUrl(data.image_url)) &&
+        (!('image_filename' in data) || isValidOptionalFilename(data.image_filename)) &&
+        isValidTimestampOrDateStr(data.created_at) &&
+        isValidTimestampOrDateStr(data.updated_at);
+    }
+
+    function isValidAnnouncement(data) {
+      let allowedFields = [
+        'event_type',
+        'title',
+        'body',
+        'created_at',
+        'updated_at'
+      ];
+      return hasNoPasswordFields() &&
+        hasOnlyAllowedFields(allowedFields) &&
+        hasRequiredFields(allowedFields) &&
+        data.event_type in ['reception', 'marriage', 'both'] &&
+        isValidStr(data.title, 3, 140) &&
+        isValidStr(data.body, 5, 800) &&
+        isValidTimestampOrDateStr(data.created_at) &&
+        isValidTimestampOrDateStr(data.updated_at);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Organisers — private profile, backend Admin SDK writes only
+    match /organisers/{uid} {
+      allow read: if isOrganiser() && request.auth.uid == uid;
+      allow create, update, delete: if false;
+    }
+
+    // 2. Wedding codes — backend Admin SDK only (prevents code enumeration)
+    match /wedding_codes/{code} {
+      allow read, write: if false;
+    }
+
+    // 3. Weddings & scoped subcollections
+    match /weddings/{weddingId} {
+      allow read: if (isOrganiser() &&
+        (request.auth.token.get('wedding_id', '') == weddingId ||
+          resource.data.organiser_uid == request.auth.uid)) ||
+        isGuestOf(weddingId);
+      allow create, delete: if false;
+      allow update: if isOrganiserOf(weddingId) && isValidWeddingUpdate(request.resource.data);
+
+      // 4. Guests — contains PII; organiser or self guest read ONLY
+      match /guests/{guestUid} {
+        allow read: if isOrganiserOf(weddingId) || isSelfGuest(weddingId, guestUid);
+        allow create, delete: if false;
+        allow update: if isOrganiserOf(weddingId) && isValidGuestUpdate(request.resource.data);
+      }
+
+      // 5. Guest lookups — backend Admin SDK only
+      match /guest_lookups/{lookupId} {
+        allow read, write: if false;
+      }
+
+      // 6. Tables — organiser only; condition fields mutable
+      match /tables/{tableId} {
+        allow read: if isOrganiserOf(weddingId);
+        allow create, delete: if false;
+        allow update: if isOrganiserOf(weddingId) && isValidTableUpdate(request.resource.data);
+      }
+
+      // 7. Seat assignments — atomic backend writes; guest list must filter by guest_uid == auth.uid
+      match /seat_assignments/{assignmentId} {
+        allow read: if isOrganiserOf(weddingId) ||
+          (isGuestOf(weddingId) && resource.data.guest_uid == request.auth.uid);
+        allow create, update, delete: if false;
+      }
+
+      // 8. Guest assignments summary — atomic backend writes; organiser or self guest read
+      match /guest_assignments/{guestUid} {
+        allow read: if isOrganiserOf(weddingId) || isSelfGuest(weddingId, guestUid);
+        allow create, update, delete: if false;
+      }
+
+      // 9. Damage alerts — organiser read only; backend managed
+      match /damage_alerts/{alertId} {
+        allow read: if isOrganiserOf(weddingId);
+        allow create, update, delete: if false;
+      }
+
+      // 10. Emergency requests — organiser read only; backend managed
+      match /emergency_requests/{reqId} {
+        allow read: if isOrganiserOf(weddingId);
+        allow create, update, delete: if false;
+      }
+
+      // 11. Gifts — readable by wedding organiser & guests; CRUD by organiser
+      match /gifts/{giftId} {
+        allow read: if isOrganiserOf(weddingId) || isGuestOf(weddingId);
+        allow create: if isOrganiserOf(weddingId) && isValidGift(request.resource.data);
+        allow update: if isOrganiserOf(weddingId) &&
+          isValidGift(request.resource.data) &&
+          areImmutableFieldsUnchanged(['created_at']);
+        allow delete: if isOrganiserOf(weddingId);
+      }
+
+      // 12. Announcements — readable by wedding organiser & guests; CRUD by organiser
+      match /announcements/{announcementId} {
+        allow read: if isOrganiserOf(weddingId) || isGuestOf(weddingId);
+        allow create: if isOrganiserOf(weddingId) && isValidAnnouncement(request.resource.data);
+        allow update: if isOrganiserOf(weddingId) &&
+          isValidAnnouncement(request.resource.data) &&
+          areImmutableFieldsUnchanged(['created_at']);
+        allow delete: if isOrganiserOf(weddingId);
+      }
+
+      // 13. Audit logs — immutable trail, organiser read only; backend writes only
+      match /audit_logs/{logId} {
+        allow read: if isOrganiserOf(weddingId);
+        allow create, update, delete: if false;
+      }
+    }
+
+    // Default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
