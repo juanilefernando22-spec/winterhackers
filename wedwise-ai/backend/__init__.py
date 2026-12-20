@@ -1,1 +1,0 @@
-"""WedWise AI backend package."""

@@ -1,2 +1,0 @@
-# AWS Amplify SPA Rewrite (ensures refreshing any React Router route never returns 404)
-/*    /index.html   200
